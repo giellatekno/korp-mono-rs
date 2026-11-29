@@ -7,13 +7,14 @@ mod status_message;
 use std::collections::HashMap;
 use std::io::BufWriter;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicU64, Ordering}};
 
-use anyhow::Context;
 use clap::{Parser, ValueEnum};
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::time::Instant;
+use rand::prelude::*;
 
 use gtcorpusutil::Root;
 
@@ -21,14 +22,6 @@ use crate::analysed::file::{ParsedAnalysedDocument, UnparsedAnalysedDocument};
 use crate::korp_mono::KorpMonoFile;
 use crate::process_sentence::process_sentence;
 use crate::status_message::{StatusMessage, StatusMessageKind};
-
-use korp_mono_fill_gen::Processor;
-use tracing::Span;
-
-use tracing_indicatif::IndicatifLayer;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-use tracing_indicatif::span_ext::IndicatifSpanExt;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum Section {
@@ -77,6 +70,10 @@ struct Args {
     #[arg(long)]
     generator_fst: Option<PathBuf>,
 
+    /// Show statistics (time spent in each step of the pipeline) at the end.
+    #[arg(long)]
+    stats: bool,
+
     /// Only run for these files.
     files: Option<Vec<PathBuf>>,
 
@@ -91,7 +88,7 @@ macro_rules! q_send_or_panic {
 }
 
 #[inline(always)]
-fn timed<F, R>(f: F) -> (std::time::Duration, R)
+fn timed<F, R>(f: F) -> (Duration, R)
 where
     F: FnOnce() -> R,
 {
@@ -101,24 +98,17 @@ where
 }
 
 fn read_to_string(
-    //pb: ProgressBar,
     //q: mpsc::Sender<StatusMessage>,
     analysed_file: gtcorpusutil::AnalysedFilePath,
 ) -> Option<(gtcorpusutil::AnalysedFilePath, String)> {
     let file = analysed_file.to_path_buf();
-    let span = tracing::info_span!("reading file", file = ?file);
-    let _guard = span.enter();
 
     let (dur, res) = timed(|| analysed_file.read_to_string());
     match res {
         Ok(string) => {
-            tracing::info!("file read ok");
-            Span::current().pb_inc(1);
-            //pb.inc(1);
             Some((analysed_file, string))
         }
         Err(e) => {
-            tracing::error!(error = ?e, "error reading file");
             None
         }
     }
@@ -130,8 +120,6 @@ fn read_to_string(
 /// path `path`) into an XML document, and send the results as a
 /// `StatusMessage` over the queue `status_queue`.
 fn parse_xml(
-    //pb: ProgressBar,
-    //next_pb: ProgressBar,
     //q: mpsc::Sender<StatusMessage>,
     analysed_file: gtcorpusutil::AnalysedFilePath,
     s: &str,
@@ -139,13 +127,11 @@ fn parse_xml(
     gtcorpusutil::AnalysedFilePath,
     Arc<Mutex<UnparsedAnalysedDocument>>,
 )> {
-    //pb.inc(1);
     let (_dur, res) = timed(|| quick_xml::de::from_str(&s));
     match res {
         Ok(xml) => Some((analysed_file, Arc::new(Mutex::new(xml)))),
         Err(_e) => {
             // TODO handle error
-            //next_pb.set_length(pb.length().unwrap() - 1);
             None
         }
     }
@@ -158,7 +144,6 @@ fn parse_xml(
 }
 
 fn parse_analyses(
-    //pb: ProgressBar,
     //q: mpsc::Sender<StatusMessage>,
     analysed_file_path: gtcorpusutil::AnalysedFilePath,
     document: Arc<Mutex<UnparsedAnalysedDocument>>,
@@ -171,7 +156,6 @@ fn parse_analyses(
     let (dur, res) = timed(|| std::panic::catch_unwind(|| ParsedAnalysedDocument::try_from(document)));
     match res {
         Ok(Ok(doc)) => {
-            //pb.inc(1);
             Some((analysed_file_path, Arc::new(Mutex::new(doc))))
         }
         Ok(Err(e)) => {
@@ -201,7 +185,6 @@ fn parse_analyses(
 }
 
 fn convert_document(
-    //pb: ProgressBar,
     //_status_queue: mpsc::Sender<StatusMessage>,
     analysed_file_path: gtcorpusutil::AnalysedFilePath,
     document: Arc<Mutex<ParsedAnalysedDocument>>,
@@ -212,14 +195,12 @@ fn convert_document(
             .expect("only 1 thread accesses this mutex");
     let korp_mono_xml_file = KorpMonoFile::from(parsed_analysed_document);
     let _dur = t0.elapsed();
-    //pb.inc(1);
     //let s = quick_xml::se::to_string(&korp_mono_xml_file).unwrap();
     //println!("{s}");
     Some((analysed_file_path, korp_mono_xml_file))
 }
 
 fn write_korpmono_file(
-    //pb: ProgressBar,
     path: gtcorpusutil::KorpMonoFilePath,
     korp_mono_file: KorpMonoFile,
 ) -> Option<gtcorpusutil::KorpMonoFilePath> {
@@ -228,7 +209,6 @@ fn write_korpmono_file(
     let parent = p.parent().expect("path to file has a parent directory");
     if let Err(e) = std::fs::create_dir_all(parent) {
         //q_send_or_panic!(q, StatusMessage::cant_create_dir(&path.file, e));
-        //pb.set_length(pb.length().unwrap() - 1);
         return None;
     }
 
@@ -241,17 +221,14 @@ fn write_korpmono_file(
         Ok(fp) => fp,
         Err(e) => {
             //q_send_or_panic!(q, StatusMessage::cant_open_file(path.to_path_buf(), e));
-            //pb.set_length(pb.length().unwrap() - 1);
             return None;
         }
     };
 
     let writer = BufWriter::new(file);
     if let Err(e) = quick_xml::se::to_utf8_io_writer(writer, &korp_mono_file) {
-        //pb.set_length(pb.length().unwrap() - 1);
         //q_send_or_panic!(q, StatusMessage::serialize_error(path.to_path_buf(), e));
     }
-    //pb.inc(1);
     Some(path)
 }
 
@@ -266,6 +243,13 @@ fn generate_missing_baseforms(
         .filter(|corpus| corpus.corpus_name.is_closed())
         .flat_map(|corpus| corpus.into_korp_mono().files().collect::<Vec<_>>())
         .collect();
+
+    let nfiles = files.len();
+
+    let pb = ProgressBar::new(nfiles as u64);
+    let nerrors = std::sync::atomic::AtomicU64::new(0);
+    pb.set_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
+    pb.set_message("0 errors");
 
     let mut gen_occurences = 0;
     let mut gen_successes = 0;
@@ -333,6 +317,8 @@ fn generate_missing_baseforms(
                     .or_insert(1);
             }
         }
+
+        pb.inc(1);
     }
 
     let _ = genlog.sync_all();
@@ -359,6 +345,31 @@ fn generate_missing_baseforms(
     //q_send_or_panic!(q, StatusMessage::read(&path, dur, &res));
     //let string = res.ok()?;
     None
+}
+
+#[derive(Copy, Clone)]
+enum Stage {
+    Read,
+    Parse,
+    Convert,
+    Write,
+}
+
+fn step<K, E>(
+    tx: &mpsc::Sender<(Stage, Duration, Option<E>)>,
+    stage: Stage,
+    f: impl Fn() -> Result<K, E>,
+) -> Result<K, E>
+where
+    E: Clone,
+{
+    let (dur, res) = timed(f);
+    let opt = match res {
+        Ok(_) => None,
+        Err(ref e) => Some(e.clone()),
+    };
+    tx.send((stage, dur, opt)).expect("reciever has not hung up");
+    res
 }
 
 #[derive(Default)]
@@ -526,6 +537,7 @@ fn main() -> anyhow::Result<()> {
         quiet,
         generator_fst,
         files,
+        stats,
         ..
     } = Args::parse();
 
@@ -550,46 +562,10 @@ fn main() -> anyhow::Result<()> {
     println!(" {nfiles} files to process...");
 
 
-    let indicatif_layer = IndicatifLayer::new();
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer().with_writer(indicatif_layer.get_stderr_writer()))
-        .with(indicatif_layer)
-        .with(tracing_subscriber::filter::Targets::new()
-            .with_target("giellacgparser", tracing_subscriber::filter::LevelFilter::OFF)
-        )
-        .init();
-
-    let read_span = tracing::info_span!("read");
-    read_span.pb_set_style(&ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
-    read_span.pb_set_length(nfiles as u64);
-    read_span.pb_set_message("Processing items");
-    read_span.pb_set_finish_message("All items processed");
-
-    let header_span_enter = read_span.enter();
-    //let m = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::stderr_with_hz(60));
-    //let sty = ProgressStyle::with_template(
-    //    "[{elapsed_precise}] {bar:40.cyan/blue} {pos:>7}/{len:7} {msg}"
-    //).unwrap().progress_chars("##-");
-
-    //let pb_read = m.add(ProgressBar::new(nfiles as u64));
-    //pb_read.set_style(sty.clone());
-    //pb_read.set_message("read");
-
-    //let pb_parse_xml = m.add(ProgressBar::new(nfiles as u64));
-    //pb_parse_xml.set_style(sty.clone());
-    //pb_parse_xml.set_message("parse xml");
-
-    //let pb_parse_analyses = m.add(ProgressBar::new(nfiles as u64));
-    //pb_parse_analyses.set_style(sty.clone());
-    //pb_parse_analyses.set_message("parse analyses");
-
-    //let pb_convert = m.add(ProgressBar::new(nfiles as u64));
-    //pb_convert.set_style(sty.clone());
-    //pb_convert.set_message("convert to korp_mono format");
-
-    //let pb_write = m.add(ProgressBar::new(nfiles as u64));
-    //pb_write.set_style(sty.clone());
-    //pb_write.set_message("write korp_mono file");
+    let pb = ProgressBar::new(nfiles as u64);
+    let nerrors = std::sync::atomic::AtomicU64::new(0);
+    pb.set_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
+    pb.set_message("0 errors");
 
     let mut file_statuses = HashMap::<PathBuf, Vec<StatusMessage>>::new();
     //let (tx, rx) = mpsc::channel::<StatusMessage>();
@@ -652,36 +628,34 @@ fn main() -> anyhow::Result<()> {
     });
     */
 
-    if !quiet {
-        //println!("korp-mono-rs starting, {nfiles} files to process...");
-    }
-
     let generator_fst = generator_fst
         .or_else(|| gtcorpusutil::find_lang_resource(&lang, "generator-gt-norm.hfstol"))
         .ok_or_else(|| anyhow::anyhow!("no generator-gt-norm.hfstol found for lang {lang}"))?;
 
     files
         .into_par_iter()
-        .filter_map(|path| read_to_string(path))
-        .filter_map(|(path, string)| parse_xml(path, &string))
-        .filter_map(|(path, doc)| parse_analyses(path, doc))
-        .filter_map(|(path, doc)| convert_document(path, doc))
-        .map(|(path, doc)| (gtcorpusutil::KorpMonoFilePath::from(path), doc))
-        .filter_map(|(path, korp_mono_file)| write_korpmono_file(path, korp_mono_file))
-        //.filter_map(|path| gen_missing_baseforms(path, processor))
-        .for_each(|_| {});
+        .map(|path| read_to_string(path)
+            .and_then(|(path, string)| parse_xml(path, &string))
+            .and_then(|(path, doc)| parse_analyses(path, doc))
+            .and_then(|(path, doc)| convert_document(path, doc))
+            .and_then(|(path, doc)| Some((gtcorpusutil::KorpMonoFilePath::from(path), doc)))
+            .and_then(|(path, korp_mono_file)| write_korpmono_file(path, korp_mono_file))
+        )
+        .for_each(|res| {
+            pb.inc(1);
+            if res.is_none() {
+                let n = nerrors.fetch_add(1, Ordering::Relaxed) + 1;
+                pb.set_message(format!("{n} errors"));
+            }
+        });
 
     println!("generating missing baseforms...");
     // Separate step for generating missing baseforms, as the fst lookups
     // are not thread safe. It's probably fast enough without being
     // parallell anyway.
+    // TODO XXX uncomment!
     let processor = korp_mono_fill_gen::Processor::new(generator_fst)?;
     generate_missing_baseforms(root, &lang, processor);
-
-    //pb1.abandon();
-    //pb2.abandon();
-    //pb3.abandon();
-    //pb4.abandon();
 
     // Drop the sender, to indicate that work is done. When the printer thread
     // notices that the transmitter is gone, it will break its loop, and stop,
