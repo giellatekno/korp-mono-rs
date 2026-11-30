@@ -1,27 +1,25 @@
 mod analysed;
 mod korp_mono;
+mod lemma;
 mod parse_year;
 mod process_sentence;
-mod status_message;
 
 use std::collections::HashMap;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::time::Duration;
-use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicU64, Ordering}};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::Context;
 use clap::{Parser, ValueEnum};
+use gtcorpusutil::{AnalysedFilePath, KorpMonoFilePath, Root};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use std::time::Instant;
-use rand::prelude::*;
 
-use gtcorpusutil::Root;
-
-use crate::analysed::file::{ParsedAnalysedDocument, UnparsedAnalysedDocument};
+use crate::analysed::AnalysedDocument;
 use crate::korp_mono::KorpMonoFile;
+use crate::lemma::{Fst, GenStatus, GeneratingLemmatizer, GeneratorPool, NoGeneration};
 use crate::process_sentence::process_sentence;
-use crate::status_message::{StatusMessage, StatusMessageKind};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum Section {
@@ -32,8 +30,11 @@ enum Section {
     Closed,
 }
 
-/// Turn analysed xml files in the analysed/ directory into vrt xml files
+/// Turn analysed jsonl files in the analysed/ directory into vrt xml files
 /// in the korp_mono/ directory.
+///
+/// The lemmas of compounds and derivations that the analyser put together
+/// are generated with the generator fst of the language.
 ///
 /// The directory where the corpus directory is stored, is taken to be
 /// `{gut_root}/giellalt` if `gut` is installed on the system. Otherwise, it
@@ -56,11 +57,8 @@ struct Args {
     #[arg(long = "skip", long = "skip-section", value_enum)]
     skip_section: Vec<Section>,
 
-    /// Don't output anything, but still write the .log files
-    #[arg(short, long)]
-    quiet: bool,
-
-    /// Do not run 'GEN'-replacements.
+    /// Don't generate lemmas. The lemma of a compound or derivation is then
+    /// the generator input, as `[[[GEN:#…]]]`.
     #[arg(long)]
     no_fill_gen: bool,
 
@@ -70,405 +68,114 @@ struct Args {
     #[arg(long)]
     generator_fst: Option<PathBuf>,
 
-    /// Show statistics (time spent in each step of the pipeline) at the end.
-    #[arg(long)]
-    stats: bool,
-
     /// Only run for these files.
     files: Option<Vec<PathBuf>>,
-
 }
 
-macro_rules! q_send_or_panic {
-    ($queue:ident, $msg:expr) => {
-        if let Err(_) = $queue.send($msg) {
-            panic!("can't send message to printer thread");
-        }
+/// Convert one analysed file, and write the korp_mono file. Returns what
+/// was done to generate lemmas.
+fn convert_file(
+    analysed_file: AnalysedFilePath,
+    generators: Option<&GeneratorPool>,
+) -> anyhow::Result<Vec<GenStatus>> {
+    let doc = AnalysedDocument::open(&analysed_file.to_path_buf())?;
+    let (korp_mono_file, statuses) = match generators {
+        Some(pool) => pool.with(|generator| {
+            let mut lemmatizer = GeneratingLemmatizer::new(generator);
+            let file = KorpMonoFile::from_analysed(doc, &mut lemmatizer)?;
+            anyhow::Ok((file, lemmatizer.statuses))
+        })?,
+        None => (KorpMonoFile::from_analysed(doc, &mut NoGeneration)?, vec![]),
     };
-}
-
-#[inline(always)]
-fn timed<F, R>(f: F) -> (Duration, R)
-where
-    F: FnOnce() -> R,
-{
-    let t0 = Instant::now();
-    let result = f();
-    (t0.elapsed(), result)
-}
-
-fn read_to_string(
-    //q: mpsc::Sender<StatusMessage>,
-    analysed_file: gtcorpusutil::AnalysedFilePath,
-) -> Option<(gtcorpusutil::AnalysedFilePath, String)> {
-    let file = analysed_file.to_path_buf();
-
-    let (dur, res) = timed(|| analysed_file.read_to_string());
-    match res {
-        Ok(string) => {
-            Some((analysed_file, string))
-        }
-        Err(e) => {
-            None
-        }
-    }
-    //q_send_or_panic!(q, StatusMessage::read(analysed_file.to_path_buf(), dur, &res));
-    //res.ok().map(|s| (analysed_file, s))
-}
-
-/// Use `quick_xml` to parse the contents of string `s` (coming from file with
-/// path `path`) into an XML document, and send the results as a
-/// `StatusMessage` over the queue `status_queue`.
-fn parse_xml(
-    //q: mpsc::Sender<StatusMessage>,
-    analysed_file: gtcorpusutil::AnalysedFilePath,
-    s: &str,
-) -> Option<(
-    gtcorpusutil::AnalysedFilePath,
-    Arc<Mutex<UnparsedAnalysedDocument>>,
-)> {
-    let (_dur, res) = timed(|| quick_xml::de::from_str(&s));
-    match res {
-        Ok(xml) => Some((analysed_file, Arc::new(Mutex::new(xml)))),
-        Err(_e) => {
-            // TODO handle error
-            None
-        }
-    }
-    //q_send_or_panic!(
-    //    q,
-    //    StatusMessage::parse_xml(analysed_file.to_path_buf(), dur, &res)
-    //);
-    //res.ok()
-    //    .map(|doc| (analysed_file, Arc::new(Mutex::new(doc))))
-}
-
-fn parse_analyses(
-    //q: mpsc::Sender<StatusMessage>,
-    analysed_file_path: gtcorpusutil::AnalysedFilePath,
-    document: Arc<Mutex<UnparsedAnalysedDocument>>,
-) -> Option<(
-    gtcorpusutil::AnalysedFilePath,
-    Arc<Mutex<ParsedAnalysedDocument>>,
-)> {
-    let document = Arc::into_inner(document).expect("only 1 thread accesses this Arc");
-    let document = Mutex::into_inner(document).expect("only 1 thread accesses this mutex");
-    let (dur, res) = timed(|| std::panic::catch_unwind(|| ParsedAnalysedDocument::try_from(document)));
-    match res {
-        Ok(Ok(doc)) => {
-            Some((analysed_file_path, Arc::new(Mutex::new(doc))))
-        }
-        Ok(Err(e)) => {
-            eprintln!("{e}");
-            None
-            //Err(e)
-        }
-        Err(e) => {
-            eprintln!("{e:?}");
-            let m = if let Some(p) = e.downcast_ref::<&str>() {
-                p.to_string()
-            } else if let Some(s) = e.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "(not &str nor String)".to_string()
-            };
-            //Err(anyhow::anyhow!("parsing analyses using giellacgparser paniced, {m}"))
-            None
-        }
-    }
-    //q_send_or_panic!(
-    //    q,
-    //    StatusMessage::parse_analyses(analysed_file_path.to_path_buf(), dur, &res)
-    //);
-    //res.ok()
-    //    .map(|doc| (analysed_file_path, Arc::new(Mutex::new(doc))))
-}
-
-fn convert_document(
-    //_status_queue: mpsc::Sender<StatusMessage>,
-    analysed_file_path: gtcorpusutil::AnalysedFilePath,
-    document: Arc<Mutex<ParsedAnalysedDocument>>,
-) -> Option<(gtcorpusutil::AnalysedFilePath, KorpMonoFile)> {
-    let t0 = Instant::now();
-    let parsed_analysed_document =
-        Mutex::into_inner(Arc::into_inner(document).expect("only 1 thread accesses this arc"))
-            .expect("only 1 thread accesses this mutex");
-    let korp_mono_xml_file = KorpMonoFile::from(parsed_analysed_document);
-    let _dur = t0.elapsed();
-    //let s = quick_xml::se::to_string(&korp_mono_xml_file).unwrap();
-    //println!("{s}");
-    Some((analysed_file_path, korp_mono_xml_file))
+    write_korpmono_file(&KorpMonoFilePath::from(analysed_file), &korp_mono_file)?;
+    Ok(statuses)
 }
 
 fn write_korpmono_file(
-    path: gtcorpusutil::KorpMonoFilePath,
-    korp_mono_file: KorpMonoFile,
-) -> Option<gtcorpusutil::KorpMonoFilePath> {
+    path: &KorpMonoFilePath,
+    korp_mono_file: &KorpMonoFile,
+) -> anyhow::Result<()> {
     let p = path.to_path_buf();
-    /* rust: temporary value dropped while borrowed */
     let parent = p.parent().expect("path to file has a parent directory");
-    if let Err(e) = std::fs::create_dir_all(parent) {
-        //q_send_or_panic!(q, StatusMessage::cant_create_dir(&path.file, e));
-        return None;
-    }
-
-    let open_result = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path.to_path_buf());
-    let file = match open_result {
-        Ok(fp) => fp,
-        Err(e) => {
-            //q_send_or_panic!(q, StatusMessage::cant_open_file(path.to_path_buf(), e));
-            return None;
-        }
-    };
-
-    let writer = BufWriter::new(file);
-    if let Err(e) = quick_xml::se::to_utf8_io_writer(writer, &korp_mono_file) {
-        //q_send_or_panic!(q, StatusMessage::serialize_error(path.to_path_buf(), e));
-    }
-    Some(path)
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("can't create directory {}", parent.display()))?;
+    let file =
+        std::fs::File::create(&p).with_context(|| format!("can't create {}", p.display()))?;
+    let mut writer = BufWriter::new(file);
+    quick_xml::se::to_utf8_io_writer(&mut writer, korp_mono_file)
+        .with_context(|| format!("can't write {}", p.display()))?;
+    writer.flush()?;
+    Ok(())
 }
 
-fn generate_missing_baseforms(
-    root: Root,
-    lang: &str,
-    processor: korp_mono_fill_gen::Processor,
-) -> Option<()> {
-    let files: Vec<gtcorpusutil::KorpMonoFilePath> = root
-        .corpora()
-        .filter(|corpus| corpus.corpus_name.lang == lang)
-        .filter(|corpus| corpus.corpus_name.is_closed())
-        .flat_map(|corpus| corpus.into_korp_mono().files().collect::<Vec<_>>())
-        .collect();
+/// Keeps the generation log (GENERATION_LOG.txt), and counts how it went.
+struct GenerationLog {
+    log: BufWriter<std::fs::File>,
+    occurrences: u64,
+    successes: u64,
+    not_found: HashMap<String, u64>,
+}
 
-    let nfiles = files.len();
+impl GenerationLog {
+    fn create(path: &str) -> anyhow::Result<Self> {
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("can't open generation log file ({path}) for writing"))?;
+        Ok(Self {
+            log: BufWriter::new(file),
+            occurrences: 0,
+            successes: 0,
+            not_found: HashMap::new(),
+        })
+    }
 
-    let pb = ProgressBar::new(nfiles as u64);
-    let nerrors = std::sync::atomic::AtomicU64::new(0);
-    pb.set_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
-    pb.set_message("0 errors");
-
-    let mut gen_occurences = 0;
-    let mut gen_successes = 0;
-
-    let mut not_found = std::collections::HashMap::new();
-
-    let generation_log = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open("GENERATION_LOG.txt");
-    let mut genlog = match generation_log {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("can't open generation log file (GENERATION_LOG.txt) for writing, aborting\n{e}");
-            return None;
-        }
-    };
-    use std::io::Write;
-
-    for file in files {
-        let (file_contents, statuses) = match processor.process(&file) {
-            Ok((string, statuses)) => (string, statuses),
-            Err(e) => {
-                eprintln!("error processing file: {e}");
-                continue;
-            }
-        };
-
-        match std::fs::write(file.to_path_buf(), file_contents) {
-            Ok(()) => {},
-            Err(e) => {
-                eprintln!("error writing updated file: {e}");
-            }
-        }
-
+    fn add(&mut self, statuses: Vec<GenStatus>) -> std::io::Result<()> {
+        let log = &mut self.log;
         for status in statuses {
-            let is_success = status.is_success();
-            let _ = writeln!(genlog, "word form: {}\n", status.word_form.trim());
-            let _ = writeln!(genlog, "{}", status.reading);
+            writeln!(log, "word form: {}\n", status.word_form.trim())?;
+            write!(log, "{}", status.reading)?;
 
-            for (i, attempt) in status.attempts.into_iter().enumerate() {
-                let i = i + 1;
-                let _ = writeln!(genlog, "  - generate attempt #{i}:");
-                let _ = writeln!(genlog, "    input: {}", attempt.input);
+            for (i, attempt) in status.attempts.iter().enumerate() {
+                writeln!(log, "  - generate attempt #{}:", i + 1)?;
+                writeln!(log, "    input: {}", attempt.input)?;
 
                 if attempt.result.is_empty() {
-                    let _ = writeln!(genlog, "    output: [no generation hit]");
+                    writeln!(log, "    output: [no generation hit]")?;
                 } else {
-                    let _ = writeln!(genlog, "    output:");
-                    for res in attempt.result {
-                        let res = without_ats::without_ats(&res);
-                        let _ = writeln!(genlog, "      - {res}");
+                    writeln!(log, "    output:")?;
+                    for res in &attempt.result {
+                        writeln!(log, "      - {res}")?;
                     }
                 }
             }
-            let _ = writeln!(genlog, "");
+            writeln!(log)?;
 
-            gen_occurences += 1;
-            if is_success {
-                gen_successes += 1;
+            self.occurrences += 1;
+            if status.is_success() {
+                self.successes += 1;
             } else {
-                let cloned = status.word_form.clone();
-                not_found.entry(cloned)
-                    .and_modify(|i| { *i += 1 })
-                    .or_insert(1);
+                *self.not_found.entry(status.word_form).or_insert(0) += 1;
             }
         }
-
-        pb.inc(1);
+        Ok(())
     }
 
-    let _ = genlog.sync_all();
+    /// Flush the log, and write NOT_GENERATED.txt: the word forms that
+    /// couldn't be generated, and how many times, most first.
+    fn finish(mut self, not_generated_path: &str) -> anyhow::Result<()> {
+        self.log.flush()?;
 
-    let mut not_found: Vec<(String, u64)> = not_found.drain().collect();
-    not_found.sort_unstable_by_key(|(_s, n)| *n);
-    not_found.reverse();
-
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open("NOT_GENERATED.txt");
-    if let Ok(mut f) = f {
-        use std::io::Write;
-        for (k, v) in not_found {
-            let k = k.trim();
-            let _ = writeln!(f, "{k}\t{v}");
+        let mut not_found: Vec<(String, u64)> = self.not_found.into_iter().collect();
+        not_found.sort_unstable_by(|(a, n), (b, m)| m.cmp(n).then(a.cmp(b)));
+        let mut f = BufWriter::new(std::fs::File::create(not_generated_path)?);
+        for (word_form, n) in not_found {
+            writeln!(f, "{}\t{n}", word_form.trim())?;
         }
-    }
+        f.flush()?;
 
-    println!("number of GEN to generate: {gen_occurences}");
-    println!("number of successfully generated: {gen_successes}");
-    println!("Forms that could not be generated written to NOT_GENERATED.txt");
-    //q_send_or_panic!(q, StatusMessage::read(&path, dur, &res));
-    //let string = res.ok()?;
-    None
-}
-
-#[derive(Copy, Clone)]
-enum Stage {
-    Read,
-    Parse,
-    Convert,
-    Write,
-}
-
-fn step<K, E>(
-    tx: &mpsc::Sender<(Stage, Duration, Option<E>)>,
-    stage: Stage,
-    f: impl Fn() -> Result<K, E>,
-) -> Result<K, E>
-where
-    E: Clone,
-{
-    let (dur, res) = timed(f);
-    let opt = match res {
-        Ok(_) => None,
-        Err(ref e) => Some(e.clone()),
-    };
-    tx.send((stage, dur, opt)).expect("reciever has not hung up");
-    res
-}
-
-#[derive(Default)]
-struct Stats {
-    tot: usize,
-    read_ok: usize,
-    read_err: usize,
-    parsexml_ok: usize,
-    parsexml_err: usize,
-    parseanl_ok: usize,
-    parseanl_err: usize,
-}
-
-impl Stats {
-    fn new(tot: usize) -> Self {
-        Self {
-            tot,
-            ..Default::default()
-        }
-    }
-
-    fn update(&mut self, kind: &StatusMessageKind) {
-        match kind {
-            StatusMessageKind::Read { result } => {
-                if result.is_ok() {
-                    self.read_ok += 1;
-                } else {
-                    self.read_err += 1;
-                }
-            }
-            StatusMessageKind::ParseXml { result } => {
-                if result.is_ok() {
-                    self.parsexml_ok += 1;
-                } else {
-                    self.parsexml_err += 1;
-                }
-            }
-            StatusMessageKind::ParseAnalyses { result } => {
-                if result.is_ok() {
-                    self.parseanl_ok += 1;
-                } else {
-                    self.parseanl_err += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn display(&self, field: &str) -> StatsDisplay {
-        match field {
-            "read" => {
-                StatsDisplay {
-                    title: "Read",
-                    ok: self.read_ok,
-                    err: self.read_err,
-                    tot: self.tot,
-                }
-            }
-            "parse_xml" => {
-                StatsDisplay {
-                    title: "Parse XML",
-                    ok: self.parsexml_ok,
-                    err: self.parsexml_err,
-                    tot: self.tot,
-                }
-            }
-            "parse_analyses" => {
-                StatsDisplay {
-                    title: "Parse analyses",
-                    ok: self.parseanl_ok,
-                    err: self.parseanl_err,
-                    tot: self.tot,
-                }
-            }
-            x => unimplemented!("SomeType missing impl for {x}"),
-        }
-    }
-}
-
-struct StatsDisplay {
-    title: &'static str,
-    ok: usize,
-    err: usize,
-    tot: usize,
-}
-
-impl std::fmt::Display for StatsDisplay {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ok = self.ok;
-        let err = self.err;
-        let tot = self.tot;
-        let pct = (ok + err) as f64 / tot as f64 * 100.0;
-        write!(formatter, "{}: {ok} OK, {err} FAILED (of {tot}, {pct}%)", self.title)
-    }
-}
-
-macro_rules! clear_line {
-    ($stream:expr) => {
-        write!($stream, "\r                                                                                          \r")
+        println!("number of lemmas to generate: {}", self.occurrences);
+        println!("number of successfully generated: {}", self.successes);
+        println!("Forms that could not be generated written to {not_generated_path}");
+        Ok(())
     }
 }
 
@@ -478,55 +185,37 @@ fn determine_root_and_files(
     skip_open: bool,
     skip_closed: bool,
     lang: &str,
-) -> anyhow::Result<(Root, Vec<gtcorpusutil::AnalysedFilePath>)> {
+) -> anyhow::Result<(Root, Vec<AnalysedFilePath>)> {
     // given: root files
     //          -    -     get root from gut config, process all files in lang
     //          x    -     process all files in lang, from the given root
     //          -    x     determine root, make sure all files are in the same root/analysed/ dir,
     //                     then process those files
     //          x    x     make sure all files given are in the root, then process those given files
-    match (root, files) {
-        (Some(root), Some(files)) => {
-            let root = Root::new(root);
-            unimplemented!()
-        }
-        (Some(root), None) => {
-            let root = Root::new(root);
-            let files = root
-                .corpora()
-                .filter(|corpus| corpus.corpus_name.lang == lang)
-                .filter(|corpus| !skip_open || !corpus.corpus_name.is_open())
-                .filter(|corpus| !skip_closed || !corpus.corpus_name.is_closed())
-                // XXX collect() here, see the impl Analysed block comment
-                .flat_map(|corpus| corpus.into_analysed().files().collect::<Vec<_>>())
-                .collect();
-            Ok((root, files))
-        }
-        (None, Some(files)) => {
-            unimplemented!()
-        }
-        (None, None) => {
-            let root = Root::from_gut_config()?;
-            let files = root
-                .corpora()
-                .filter(|corpus| corpus.corpus_name.lang == lang)
-                .filter(|corpus| !skip_open || !corpus.corpus_name.is_open())
-                .filter(|corpus| !skip_closed || !corpus.corpus_name.is_closed())
-                // XXX collect() here, see the impl Analysed block comment
-                .flat_map(|corpus| corpus.into_analysed().files().collect::<Vec<_>>())
-                .collect();
-            Ok((root, files))
+    let root = match (root, files) {
+        (Some(_root), Some(_files)) => unimplemented!(),
+        (None, Some(_files)) => unimplemented!(),
+        (Some(root), None) => Root::new(root),
+        (None, None) => Root::from_gut_config()?,
+    };
+
+    let mut files = vec![];
+    for corpus in root
+        .corpora()
+        .filter(|corpus| corpus.corpus_name.lang == lang)
+        // the -orig corpora have no analysed/ directory
+        .filter(|corpus| !corpus.corpus_name.is_orig)
+        .filter(|corpus| !skip_open || !corpus.corpus_name.is_open())
+        .filter(|corpus| !skip_closed || !corpus.corpus_name.is_closed())
+    {
+        for file in corpus.into_analysed().jsonl_files() {
+            match file {
+                Ok(file) => files.push(file),
+                Err(e) => eprintln!("warning: skipping: {e}"),
+            }
         }
     }
-    //let files: Vec<gtcorpusutil::AnalysedFilePath> = if let Some(single_file) = single_file {
-    //    let single_file = gtcorpusutil::utils::path_make_absolute_and_canonicalize(single_file)?;
-    //    let file = gtcorpusutil::AnalysedFilePath::builder()
-    //        .file(PathBuf::from(single_file))
-    //        .build();
-    //    // TODO
-    //    vec![file]
-    //} else {
-    //};
+    Ok((root, files))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -534,11 +223,9 @@ fn main() -> anyhow::Result<()> {
         language: lang,
         skip_section: skip_sections,
         root,
-        quiet,
+        no_fill_gen,
         generator_fst,
         files,
-        stats,
-        ..
     } = Args::parse();
 
     let skip_open = skip_sections.contains(&Section::Open);
@@ -549,7 +236,17 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (root, files) = determine_root_and_files(root, files, skip_open, skip_closed, &lang)?;
+    let generators = if no_fill_gen {
+        None
+    } else {
+        let path = generator_fst
+            .or_else(|| gtcorpusutil::find_lang_resource(&lang, "generator-gt-norm.hfstol"))
+            .ok_or_else(|| anyhow::anyhow!("no generator-gt-norm.hfstol found for lang {lang}"))?;
+        println!("loading generator {}", path.display());
+        Some(GeneratorPool::new(Fst::load(&path)?))
+    };
+
+    let (_root, files) = determine_root_and_files(root, files, skip_open, skip_closed, &lang)?;
 
     let nfiles = files.len();
     print!("korp_mono: {lang} ");
@@ -561,124 +258,42 @@ fn main() -> anyhow::Result<()> {
     }
     println!(" {nfiles} files to process...");
 
+    let generation_log = match generators {
+        Some(_) => Some(Mutex::new(GenerationLog::create("GENERATION_LOG.txt")?)),
+        None => None,
+    };
 
     let pb = ProgressBar::new(nfiles as u64);
-    let nerrors = std::sync::atomic::AtomicU64::new(0);
+    let nerrors = AtomicU64::new(0);
     pb.set_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
     pb.set_message("0 errors");
 
-    let mut file_statuses = HashMap::<PathBuf, Vec<StatusMessage>>::new();
-    //let (tx, rx) = mpsc::channel::<StatusMessage>();
-
-    /*
-    let jh = std::thread::spawn(move || {
-        //let mut stdout = std::io::stdout().lock();
-        use std::io::Write;
-
-        let mut stats = Stats::new(nfiles);
-
-        if !quiet {
-            //write!(stdout, "...").expect("can write to stdout");
-        }
-        loop {
-            match rx.recv() {
-                Err(_) => break,
-                Ok(msg) => {
-                    file_statuses
-                        .entry(msg.path.clone())
-                        .and_modify(|vec| vec.push(msg.clone()))
-                        .or_insert_with(|| vec![msg.clone()]);
-
-                    stats.update(&msg.kind);
-
-                    match msg.kind {
-                        StatusMessageKind::Read { result } => {
-                            *ii.lock().unwrap() += 1;
-                            pb_a.inc(1);
-                            //let _ = clear_line!(stdout);
-                            //let _ = write!(stdout, "{}", stats.display("read"));
-                        }
-                        StatusMessageKind::ParseXml { result } => {
-                            //pb2.inc(1);
-                            //let _ = clear_line!(stdout);
-                            //let _ = write!(stdout, "{}", stats.display("parse_xml"));
-                        }
-                        StatusMessageKind::ParseAnalyses { result } => {
-                            pb3.inc(1);
-                            //let _ = clear_line!(stdout);
-                            //let _ = write!(stdout, "{}", stats.display("parse_analyses"));
-                            match result {
-                                Ok(x) => {},
-                                Err(e) => {
-                                    //let _ = clear_line!(stdout);
-                                    //println!("\n\n\nERR: Parse analyses (file: {})", msg.path.display());
-                                    for x in e {
-                                        //println!("\n- {x}");
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
+    files.into_par_iter().for_each(|file| {
+        let path = file.to_path_buf();
+        match convert_file(file, generators.as_ref()) {
+            Ok(statuses) => {
+                if let Some(log) = &generation_log {
+                    let mut log = log.lock().expect("not poisoned");
+                    if let Err(e) = log.add(statuses) {
+                        pb.println(format!("can't write to generation log: {e}"));
                     }
                 }
             }
-        }
-        //write!(stdout, "\n").expect("can write to stdout");
-        file_statuses
-    });
-    */
-
-    let generator_fst = generator_fst
-        .or_else(|| gtcorpusutil::find_lang_resource(&lang, "generator-gt-norm.hfstol"))
-        .ok_or_else(|| anyhow::anyhow!("no generator-gt-norm.hfstol found for lang {lang}"))?;
-
-    files
-        .into_par_iter()
-        .map(|path| read_to_string(path)
-            .and_then(|(path, string)| parse_xml(path, &string))
-            .and_then(|(path, doc)| parse_analyses(path, doc))
-            .and_then(|(path, doc)| convert_document(path, doc))
-            .and_then(|(path, doc)| Some((gtcorpusutil::KorpMonoFilePath::from(path), doc)))
-            .and_then(|(path, korp_mono_file)| write_korpmono_file(path, korp_mono_file))
-        )
-        .for_each(|res| {
-            pb.inc(1);
-            if res.is_none() {
+            Err(e) => {
                 let n = nerrors.fetch_add(1, Ordering::Relaxed) + 1;
                 pb.set_message(format!("{n} errors"));
+                pb.println(format!("{}: {e:#}", path.display()));
             }
-        });
+        }
+        pb.inc(1);
+    });
+    pb.finish();
 
-    println!("generating missing baseforms...");
-    // Separate step for generating missing baseforms, as the fst lookups
-    // are not thread safe. It's probably fast enough without being
-    // parallell anyway.
-    // TODO XXX uncomment!
-    let processor = korp_mono_fill_gen::Processor::new(generator_fst)?;
-    generate_missing_baseforms(root, &lang, processor);
-
-    // Drop the sender, to indicate that work is done. When the printer thread
-    // notices that the transmitter is gone, it will break its loop, and stop,
-    // allowing the jh.join() to unblock.
-    //drop(tx);
-    //let file_statuses = jh.join().expect("printer thread didn't panic");
-    //m.clear().unwrap();
-
-    /*
-    // write out all status files
-    for (path, statuses) in file_statuses.iter() {
-        // the path we store is an analysed path
-        let path = AnalysedFilePath::new_unchecked(path.to_path_buf());
-        let path = korp_mono::path::KorpMonoPath::from(path);
-        let path = path.inner.with_extension("log");
-        let status_text: String = statuses
-            .iter()
-            .map(|status| format!("{status}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = std::fs::write(path, status_text);
+    if let Some(log) = generation_log {
+        log.into_inner()
+            .expect("not poisoned")
+            .finish("NOT_GENERATED.txt")?;
     }
-    */
 
     println!("all done");
     Ok(())

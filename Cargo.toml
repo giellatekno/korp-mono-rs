@@ -8,20 +8,26 @@ anyhow = "1.0.96"
 clap = { version = "4.5.30", features = ["derive"] }
 dedent = "0.1.1"
 env_logger = "0.11.7"
-giellacgparser = { git = "https://github.com/giellatekno/giellacgparser" }
+# TODO: back to git (pinned) once these are pushed
+giellacgparser = { path = "../giellacgparser", default-features = false, features = ["jsonl"] }
+giellacg-models = { path = "../giellacg-models" }
 itertools = "0.14.0"
-ouroboros = "0.18.5"
 quick-xml = { version = "0.37.2", features = ["serialize"] }
 rayon = "1.10.0"
 serde = { version = "1.0.218", features = ["derive"] }
 tap = "1.0.1"
 walkdir = "2.5.0"
-gtcorpusutil = { git = "https://github.com/giellatekno/gtcorpusutil" }
-#korp-mono-fill-gen = { git = "https://github.com/giellatekno/korp-mono-fill-gen", version = "0.1.2" }
-korp-mono-fill-gen = { path = "/home/anders/projects/korp-mono-fill-gen" }
+gtcorpusutil = { path = "../gtcorpusutil" }
+# the rust port of hfst (same rev as cloudanalysis/runner)
+hfst = { git = "https://github.com/divvun/hfst-rs", rev = "efd3e891980ef5812ec9fa4e201d35d6ba9c4f1a", default-features = false }
 indicatif = { version = "0.18.4", features = ["rayon", "improved_unicode"] }
 tracing = "0.1.44"
 tracing-indicatif = "0.3.14"
 tracing-subscriber = "0.3.23"
 without-ats = "0.1"
 rand = "0.10.3"
+
+[dev-dependencies]
+serde_json = "1"
+# the tests write their input in the giella-cg text format
+giellacgparser = { path = "../giellacgparser", default-features = false, features = ["jsonl", "text"] }

@@ -1,22 +1,21 @@
-//! Transform an fst_analysis_parser::Sentence to the string format
-//! needed by the korp_mono file. This format contains each word in the
-//! sentence on its own line. Additionaly, each line contains tab-separated
-//! properties of that word. Such as this:
+//! Transform the cohorts of a sentence to the string format needed by the
+//! korp_mono file. This format contains each word in the sentence on its own
+//! line. Additionaly, each line contains tab-separated properties of that
+//! word. Such as this:
 //!
-//! Sääʹmǩiõl	sääʹmǩiõll	N	N.Pl.Nom	1	SUBJ	3
-//! da	da	CC	CC	2	CNP	1
-//! kulttuur	kulttuur	N	N.Pl.Nom	3	HNOUN	4
-//! jeälltummuš	jeälltummuš	N	N.Sg.Nom	4	HNOUN	0
+//! Sääʹmǩiõl    sääʹmǩiõll    N    N.Pl.Nom    1    SUBJ    3
+//! da    da    CC    CC    2    CNP    1
+//! kulttuur    kulttuur    N    N.Pl.Nom    3    HNOUN    4
+//! jeälltummuš    jeälltummuš    N    N.Sg.Nom    4    HNOUN    0
 
-use std::fmt::Debug;
+use std::fmt::Write;
 
-use giellacgparser::{
-    Reading,
-    tag::{Pos, Tag},
-};
+use giellacg_models::{Analysis, Cohort, Pos, Tag};
 use itertools::Itertools;
 
-fn tags_of<'a>(analysis: &'a giellacgparser::Analysis<'a>) -> impl Iterator<Item = &'a Tag<'a>> {
+use crate::lemma::Lemmatizer;
+
+fn tags_of<'a>(analysis: &'a Analysis<'a>) -> impl Iterator<Item = &'a Tag<'a>> {
     analysis
         .all_tags()
         // don't include the tags that start with an "<",
@@ -24,156 +23,68 @@ fn tags_of<'a>(analysis: &'a giellacgparser::Analysis<'a>) -> impl Iterator<Item
         // from korp_mono.py:
         // <cohort-with-dynamic-compound> <ext> <cs> <hab>
         // <loc> <gen> <ctjHead>
-        // We already did the pos
         .filter(|&tag| !tag.is_sem())
         .filter(|&tag| !tag.is_angle_bracketed())
         .filter(|&tag| !tag.is_err_starts_with("Orth"))
 }
 
-/// Turn a [`fst_analysis_parser::Sentence`] into a [`String`].
+/// Turn the cohorts of a sentence into a [`String`].
 ///
-/// Each Sentence will be turned into one line, with the fields separated by
+/// Each cohort will be turned into one line, with the fields separated by
 /// tab. The fields are, in this order:
 ///
 /// word form, lemma, pos, morpho syntactic description, self_id,
 /// functional label, parent_id
-pub fn process_sentence<'a, 'b>(sentence: &'a giellacgparser::Sentence<'b>) -> String {
+pub fn process_sentence<'a, I>(cohorts: I, lemmatizer: &mut impl Lemmatizer) -> String
+where
+    I: IntoIterator<Item = &'a Cohort<'a>>,
+{
     let mut s = String::with_capacity(32);
 
-    fn add_line(
-        s: &mut String,
-        word_form: &str,
-        lemma: &str,
-        pos: giellacgparser::tag::Pos,
-        tags: &str,
-        self_id: usize,
-        func: &str,
-        parent_id: usize,
-    ) {
-        use std::fmt::Write;
-        s.push_str(word_form);
-        s.push('\t');
-        s.push_str(lemma);
-        s.push('\t');
-        s.push_str(pos.as_str());
-        s.push('\t');
-        s.push_str(tags);
-        s.push('\t');
-        write!(s, "{self_id}").expect("can always write to String");
-        s.push('\t');
-        s.push_str(func);
-        s.push('\t');
-        write!(s, "{parent_id}").expect("can always write to String");
-        s.push('\n');
-    }
+    for cohort in cohorts {
+        let wf = cohort.word_form;
 
-    for part in sentence.parts.iter() {
-        match part {
-            giellacgparser::SentencePart::Cohort(cohort) => {
-                let wf: &str = cohort.word_form;
-
-                if wf == "¶" {
-                    // sentinel word to indicate end of paragraph,
-                    // or end of line, or something like this
-                    continue;
-                }
-
-                let mut pos = Pos::Unknown;
-                let mut self_id = 0;
-                let mut parent_id = 0;
-                let mut func = String::from("X");
-                let mut msd = String::from("___");
-
-                match cohort.first_reading_with_analysis() {
-                    Some(reading) => {
-                        let lemma = giellacgparser::reading_lemma(reading.clone());
-                        if let Some(ref analysis) = reading.borrow().analysis {
-                            if let Some(funcc) = analysis.func {
-                                func = funcc.replace(">", "→").as_str().replace("<", "←");
-                            }
-                            if let Some((f, t)) = analysis.deprel {
-                                self_id = f;
-                                parent_id = t;
-                            }
-
-                            msd = tags_of(analysis).join(".");
-                            pos = analysis.pos;
-                        }
-
-                        add_line(&mut s, wf, &lemma, pos, &msd, self_id, &func, parent_id);
-                    }
-                    None => {
-                        // None of the readings had an analysis, so we're
-                        // just going to have to put "empty" data for this word
-                        // TODO what should the LEMMA field be? The word form,
-                        // or some kind of blank value?
-                        let lemma = cohort.word_form;
-                        add_line(&mut s, wf, &lemma, pos, &msd, self_id, &func, parent_id);
-                    }
-                }
-            }
-            giellacgparser::SentencePart::CohortSeparator(_sep) => {
-                // TODO check if sep is non-whitespace, and if so,
-                // add it (of course, there will be no analysis)
-                // code=something like the commented-out code
-                //if !s.trim().is_empty() {
-                //    s.push_str(sep.0);
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\t');
-                //    s.push_str("___");
-                //    s.push('\n');
-                //}
-            }
+        // Only the giella-cg text format has "¶" cohorts. The JSONL files
+        // have them removed.
+        if wf == "¶" {
+            continue;
         }
+
+        let mut pos = Pos::Unknown;
+        let mut func = String::from("X");
+        let mut msd = String::from("___");
+        let mut lemma = wf.to_string();
+        // TODO what should the LEMMA field be, for a word without analysis?
+        // The word form, or some kind of blank value?
+        let mut dep = cohort.dep;
+
+        if let Some(reading) = cohort.first_reading_with_analysis() {
+            let analysis = reading.analysis.as_ref().expect("has analysis");
+            lemma = lemmatizer.lemma(wf, reading);
+            if let Some(f) = analysis.func {
+                func = f.replace('>', "→").replace('<', "←");
+            }
+            dep = dep.or(analysis.deprel);
+            msd = tags_of(analysis).join(".");
+            pos = analysis.pos;
+        }
+
+        let (self_id, parent_id) = dep.unwrap_or((0, 0));
+        writeln!(
+            s,
+            "{wf}\t{lemma}\t{pos}\t{msd}\t{self_id}\t{func}\t{parent_id}",
+            pos = pos.as_str()
+        )
+        .expect("can always write to String");
     }
     s
 }
 
-// THIS WILL BE IMPLEMENTED IN giellacgparser::Reading::get_full_lemma()
-//fn make_gen_lemma_string(reading: &Reading) -> String {
-//    use std::{rc::Rc, fmt::Write};
-//    let mut s = String::from("[[[GEN:");
-//    let mut current = Rc::clone(reading.children.first()
-//        .expect("already checked that reading has children")
-//    );
-//    loop {
-//        if current.borrow().analysis.is_none() {
-//            // reading has no analysis, nothing to write
-//            break;
-//        };
-//        s.push('#');
-//        s.push_str(current.borrow().lemma);
-//        match current.borrow().analysis {
-//            Some(ref analysis) => {
-//                for tag in tags_of(&analysis) {
-//                    write!(s, "+{tag}").expect("write! to String");
-//                }
-//            }
-//            None => {}
-//        }
-//        if current.borrow().children.is_empty() {
-//            break;
-//        }
-//        let borrow = current.borrow();
-//        let next = &borrow.children.first().unwrap();
-//        current = Rc::clone(next);
-//    }
-//    s.push_str("]]]");
-//    s
-//}
-
 #[cfg(test)]
 mod tests {
     use super::process_sentence;
+    use crate::lemma::NoGeneration;
+    use giellacgparser::jsonl::SentenceLine;
     use giellacgparser::parse_sentences;
 
     /// A processed line.
@@ -208,12 +119,8 @@ mod tests {
         /// Check if this processed line, is equal to some other processed line
         fn is_equal_to(&self, other: &str) {
             let actual = processed_from_str(other);
-            let Some((before, _after)) = actual.lemma.split_once(":::") else {
-                panic!("actual lemma doesn't contain :::");
-            };
-            let actual_lemma = format!("{before}]]]");
             assert_eq!(self.word_form, actual.word_form);
-            assert_eq!(self.lemma, actual_lemma);
+            assert_eq!(self.lemma, actual.lemma);
             assert_eq!(self.pos, actual.pos);
             assert_eq!(self.msd, actual.msd);
             assert_eq!(self.self_id, actual.self_id);
@@ -232,8 +139,49 @@ mod tests {
         };
         assert!(rest.is_empty());
         let first = sentences.sentences.first().expect("There is a sentence.");
-        let actual = process_sentence(first);
+        let actual = process_sentence(first.cohorts(), &mut NoGeneration);
         expected.is_equal_to(&actual);
+    }
+
+    /// The same as [`test_case`], but with the input as a JSONL sentence.
+    fn test_case_json(input_json: &str, expected: Processed) {
+        let line: SentenceLine = serde_json::from_str(input_json).expect("valid json");
+        let cohorts: Vec<_> = line.cohorts().collect();
+        let actual = process_sentence(&cohorts, &mut NoGeneration);
+        expected.is_equal_to(&actual);
+    }
+
+    #[test]
+    fn vurkkodanvásttuid_json() {
+        test_case_json(
+            r#"{"p":0,"s":[{"w":"vurkkodanvásttuid","ds":22,"dp":19,"rs":[{"l":"vástu","ts":["N","Sem/Dummytag","Pl","Acc","<W:0.0>","<cohort-with-dynamic-compound>","<cohort-with-dynamic-compound>","@-F<OBJ"],"s":{"l":"vurkkodit","ts":["Ex/V","TV","Der/NomAct","N","Cmp/SgNom","Cmp","<W:0.0>"]}}]}]}"#,
+            Processed {
+                word_form: "vurkkodanvásttuid",
+                lemma: "[[[GEN:#vurkkodit+V+TV+Der/NomAct+N+Cmp/SgNom+Cmp#vástu+N+Sg+Nom]]]",
+                pos: "N",
+                msd: "N.Pl.Acc",
+                self_id: "22",
+                func: "-F←OBJ",
+                parent_id: "19\n",
+            },
+        );
+    }
+
+    #[test]
+    fn no_analysis_json() {
+        // dependency numbers from the cohort even without an analysis
+        test_case_json(
+            r#"{"p":0,"s":[{"w":"kristendomme","ds":4,"dp":0,"rs":[{"l":"kristendomme","ts":["?","@X"]}]}]}"#,
+            Processed {
+                word_form: "kristendomme",
+                lemma: "kristendomme",
+                pos: "UNKNOWN",
+                msd: "___",
+                self_id: "4",
+                func: "X",
+                parent_id: "0\n",
+            },
+        );
     }
 
     /// ------------------------
@@ -264,7 +212,7 @@ mod tests {
     fn vuosttassadjásaš() {
         //! line that korp-mono-rs generates:
         //!
-        //! vuosttas+A+Ord+Cmp/Attr+Cmp#sadjásaš+N+Nom	vuosttas+A+Ord+Cmp/Attr+Cmp#sadjásaš+N+Nom+?	inf
+        //! vuosttas+A+Ord+Cmp/Attr+Cmp#sadjásaš+N+Nom    vuosttas+A+Ord+Cmp/Attr+Cmp#sadjásaš+N+Nom+?    inf
 
         test_case(
             concat!(
