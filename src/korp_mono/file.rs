@@ -76,8 +76,9 @@ impl Sentence {
 }
 
 /// In the <header><genre> of a corpus document, there are many strings that
-/// we must consolidate to our categories.
-fn genre_map(s: &str) -> &str {
+/// we must consolidate to our categories. "" for a code that isn't one of
+/// them.
+pub fn genre_map(s: &str) -> &str {
     match s {
         "admin" | "administration" => "administration",
         "bible" => "bible",
@@ -108,31 +109,17 @@ impl text {
             sentences: mut reader,
         } = doc;
 
-        let gt_domain = match header.genre {
-            Some(genre) => Some(genre_map(genre.code.as_str()).to_string()),
-            None => Some("".to_string()),
-        };
+        // Missing metadata is written as "" (and reported by
+        // Header::warnings): it shows up blank in Korp.
+        let gt_domain = header.genre.as_deref().map(genre_map).unwrap_or("").to_string();
 
         let (date, datefrom, dateto) = parse_year(header.year.as_deref());
 
-        let (first_name, last_name, nationality) = match header.authors {
-            None => (
-                Some("".to_string()),
-                Some("".to_string()),
-                Some("".to_string()),
-            ),
-            Some(authors) => {
-                // anders: for now, we just take the first?
-                // what should we do here? there's only one "field"
-                // in the outgoing xml structure...
-                let person = authors.first().expect("if no authors in original file, would have serialized to None instead of Some(vec), but we have a vec, so it should not be empty.");
-                (
-                    Some(person.firstname.clone().unwrap_or_default()),
-                    Some(person.lastname.clone().unwrap_or_default()),
-                    Some(person.nationality.clone().unwrap_or_default()),
-                )
-            }
-        };
+        // only one author per text in Korp: the first
+        let (first_name, last_name, nationality) = header.first_author();
+        let first_name = first_name.unwrap_or("").to_string();
+        let last_name = last_name.unwrap_or("").to_string();
+        let nationality = nationality.unwrap_or("").to_string();
 
         let mut sentence = vec![];
         while let Some(line) = reader.next_sentence() {
@@ -144,13 +131,13 @@ impl text {
         }
 
         Ok(Self {
-            title: header.title,
+            title: Some(header.title.unwrap_or_default()),
             lang: Some(lang),
-            orig_lang: header.translated_from,
-            first_name,
-            last_name,
-            nationality,
-            gt_domain,
+            orig_lang: Some(header.translated_from.unwrap_or_default()),
+            first_name: Some(first_name),
+            last_name: Some(last_name),
+            nationality: Some(nationality),
+            gt_domain: Some(gt_domain),
             date: Some(date),
             datefrom: Some(datefrom),
             dateto: Some(dateto),

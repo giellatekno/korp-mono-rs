@@ -23,7 +23,8 @@ impl AnalysedDocument {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let sentences = jsonl::Reader::open(path)?;
         let document = sentences.document();
-        let header: Header = quick_xml::de::from_str(&document.header)?;
+        // never fails: what is missing is reported by Header::warnings
+        let header = Header::parse(&document.header);
         Ok(AnalysedDocument {
             lang: document.lang.clone(),
             header,

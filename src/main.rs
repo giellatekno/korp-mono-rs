@@ -6,7 +6,7 @@ mod process_sentence;
 
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,7 +16,7 @@ use gtcorpusutil::{AnalysedFilePath, KorpMonoFilePath, Root};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 
-use crate::analysed::AnalysedDocument;
+use crate::analysed::{AnalysedDocument, header};
 use crate::korp_mono::KorpMonoFile;
 use crate::lemma::{Fst, GenStatus, GeneratingLemmatizer, GeneratorPool, NoGeneration};
 use crate::process_sentence::process_sentence;
@@ -68,17 +68,27 @@ struct Args {
     #[arg(long)]
     generator_fst: Option<PathBuf>,
 
+    /// Where to write the logs: GENERATION_LOG.txt and NOT_GENERATED.txt
+    /// (the lemmas that couldn't be generated), and METADATA_WARNINGS.txt
+    /// (the metadata Korp uses that the documents lack). Created if it
+    /// doesn't exist.
+    #[arg(long, default_value = ".")]
+    log_dir: PathBuf,
+
     /// Only run for these files.
     files: Option<Vec<PathBuf>>,
 }
 
 /// Convert one analysed file, and write the korp_mono file. Returns what
-/// was done to generate lemmas.
+/// was done to generate lemmas, and what the document's metadata lacks.
 fn convert_file(
     analysed_file: AnalysedFilePath,
     generators: Option<&GeneratorPool>,
-) -> anyhow::Result<Vec<GenStatus>> {
+) -> anyhow::Result<(Vec<GenStatus>, Vec<header::Warning>)> {
     let doc = AnalysedDocument::open(&analysed_file.to_path_buf())?;
+    let warnings = doc
+        .header
+        .warnings(|code| !korp_mono::genre_map(code).is_empty());
     let (korp_mono_file, statuses) = match generators {
         Some(pool) => pool.with(|generator| {
             let mut lemmatizer = GeneratingLemmatizer::new(generator);
@@ -88,7 +98,7 @@ fn convert_file(
         None => (KorpMonoFile::from_analysed(doc, &mut NoGeneration)?, vec![]),
     };
     write_korpmono_file(&KorpMonoFilePath::from(analysed_file), &korp_mono_file)?;
-    Ok(statuses)
+    Ok((statuses, warnings))
 }
 
 fn write_korpmono_file(
@@ -117,9 +127,10 @@ struct GenerationLog {
 }
 
 impl GenerationLog {
-    fn create(path: &str) -> anyhow::Result<Self> {
-        let file = std::fs::File::create(path)
-            .with_context(|| format!("can't open generation log file ({path}) for writing"))?;
+    fn create(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::create(path).with_context(|| {
+            format!("can't open generation log file ({}) for writing", path.display())
+        })?;
         Ok(Self {
             log: BufWriter::new(file),
             occurrences: 0,
@@ -161,7 +172,7 @@ impl GenerationLog {
 
     /// Flush the log, and write NOT_GENERATED.txt: the word forms that
     /// couldn't be generated, and how many times, most first.
-    fn finish(mut self, not_generated_path: &str) -> anyhow::Result<()> {
+    fn finish(mut self, not_generated_path: &Path) -> anyhow::Result<()> {
         self.log.flush()?;
 
         let mut not_found: Vec<(String, u64)> = self.not_found.into_iter().collect();
@@ -174,9 +185,77 @@ impl GenerationLog {
 
         println!("number of lemmas to generate: {}", self.occurrences);
         println!("number of successfully generated: {}", self.successes);
-        println!("Forms that could not be generated written to {not_generated_path}");
+        println!(
+            "Forms that could not be generated written to {}",
+            not_generated_path.display()
+        );
         Ok(())
     }
+}
+
+/// Keeps METADATA_WARNINGS.txt: per document, the metadata Korp uses that
+/// it lacks (one line per field: path, field, problem), and counts them per
+/// field.
+struct MetadataLog {
+    log: BufWriter<std::fs::File>,
+    documents: u64,
+    per_field: std::collections::BTreeMap<&'static str, u64>,
+}
+
+impl MetadataLog {
+    fn create(path: &Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("can't open {} for writing", path.display()))?;
+        Ok(Self {
+            log: BufWriter::new(file),
+            documents: 0,
+            per_field: Default::default(),
+        })
+    }
+
+    fn add(&mut self, path: &Path, warnings: &[header::Warning]) -> std::io::Result<()> {
+        if warnings.is_empty() {
+            return Ok(());
+        }
+        self.documents += 1;
+        for warning in warnings {
+            writeln!(self.log, "{}\t{}\t{}", path.display(), warning.field, warning.problem)?;
+            *self.per_field.entry(warning.field).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, path: &Path) -> anyhow::Result<()> {
+        self.log.flush()?;
+        if self.documents == 0 {
+            println!("metadata: nothing missing");
+            return Ok(());
+        }
+        let fields: Vec<String> = self
+            .per_field
+            .iter()
+            .map(|(field, n)| format!("{field}: {n}"))
+            .collect();
+        println!(
+            "metadata: {} documents lack some ({}), written to {}",
+            self.documents,
+            fields.join(", "),
+            path.display()
+        );
+        Ok(())
+    }
+}
+
+/// Is `path` in the `hist/` directory of an analysed/ directory
+/// (`corpus-xxx/analysed/hist/…`)? It has texts in a historical orthography,
+/// with its own genre directories (hist/facta, hist/news, …). They go into
+/// a Korp of their own, made by another tool (gen-altorth-korps in the
+/// korp repo), so they are skipped here.
+fn is_hist(path: &Path) -> bool {
+    let components: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    components.windows(3).any(|w| {
+        w[0].to_str().is_some_and(|s| s.starts_with("corpus-")) && w[1] == "analysed" && w[2] == "hist"
+    })
 }
 
 fn determine_root_and_files(
@@ -185,7 +264,7 @@ fn determine_root_and_files(
     skip_open: bool,
     skip_closed: bool,
     lang: &str,
-) -> anyhow::Result<(Root, Vec<AnalysedFilePath>)> {
+) -> anyhow::Result<(Root, Vec<AnalysedFilePath>, Vec<walkdir::Error>)> {
     // given: root files
     //          -    -     get root from gut config, process all files in lang
     //          x    -     process all files in lang, from the given root
@@ -200,6 +279,9 @@ fn determine_root_and_files(
     };
 
     let mut files = vec![];
+    // a directory or file that can't be read while listing: as much a
+    // failure as a file that can't be read
+    let mut errors = vec![];
     for corpus in root
         .corpora()
         .filter(|corpus| corpus.corpus_name.lang == lang)
@@ -210,12 +292,13 @@ fn determine_root_and_files(
     {
         for file in corpus.into_analysed().jsonl_files() {
             match file {
+                Ok(file) if is_hist(&file.to_path_buf()) => {}
                 Ok(file) => files.push(file),
-                Err(e) => eprintln!("warning: skipping: {e}"),
+                Err(e) => errors.push(e),
             }
         }
     }
-    Ok((root, files))
+    Ok((root, files, errors))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -225,6 +308,7 @@ fn main() -> anyhow::Result<()> {
         root,
         no_fill_gen,
         generator_fst,
+        log_dir,
         files,
     } = Args::parse();
 
@@ -246,7 +330,13 @@ fn main() -> anyhow::Result<()> {
         Some(GeneratorPool::new(Fst::load(&path)?))
     };
 
-    let (_root, files) = determine_root_and_files(root, files, skip_open, skip_closed, &lang)?;
+    let (_root, files, listing_errors) =
+        determine_root_and_files(root, files, skip_open, skip_closed, &lang)?;
+    for e in &listing_errors {
+        eprintln!("error: can't list the analysed files: {e}");
+    }
+    std::fs::create_dir_all(&log_dir)
+        .with_context(|| format!("can't create the log directory {}", log_dir.display()))?;
 
     let nfiles = files.len();
     print!("korp_mono: {lang} ");
@@ -259,30 +349,37 @@ fn main() -> anyhow::Result<()> {
     println!(" {nfiles} files to process...");
 
     let generation_log = match generators {
-        Some(_) => Some(Mutex::new(GenerationLog::create("GENERATION_LOG.txt")?)),
+        Some(_) => Some(Mutex::new(GenerationLog::create(&log_dir.join("GENERATION_LOG.txt"))?)),
         None => None,
     };
 
+    let metadata_log = Mutex::new(MetadataLog::create(&log_dir.join("METADATA_WARNINGS.txt"))?);
+
+    // (pb.println prints nothing when the bar is hidden, e.g. when the
+    // output isn't a terminal, so errors are printed with pb.suspend)
     let pb = ProgressBar::new(nfiles as u64);
-    let nerrors = AtomicU64::new(0);
+    let nerrors = AtomicU64::new(listing_errors.len() as u64);
     pb.set_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
-    pb.set_message("0 errors");
+    pb.set_message(format!("{} errors", nerrors.load(Ordering::Relaxed)));
 
     files.into_par_iter().for_each(|file| {
         let path = file.to_path_buf();
         match convert_file(file, generators.as_ref()) {
-            Ok(statuses) => {
+            Ok((statuses, warnings)) => {
+                if let Err(e) = metadata_log.lock().expect("not poisoned").add(&path, &warnings) {
+                    pb.suspend(|| eprintln!("can't write to the metadata log: {e}"));
+                }
                 if let Some(log) = &generation_log {
                     let mut log = log.lock().expect("not poisoned");
                     if let Err(e) = log.add(statuses) {
-                        pb.println(format!("can't write to generation log: {e}"));
+                        pb.suspend(|| eprintln!("can't write to generation log: {e}"));
                     }
                 }
             }
             Err(e) => {
                 let n = nerrors.fetch_add(1, Ordering::Relaxed) + 1;
                 pb.set_message(format!("{n} errors"));
-                pb.println(format!("{}: {e:#}", path.display()));
+                pb.suspend(|| eprintln!("{}: {e:#}", path.display()));
             }
         }
         pb.inc(1);
@@ -292,9 +389,33 @@ fn main() -> anyhow::Result<()> {
     if let Some(log) = generation_log {
         log.into_inner()
             .expect("not poisoned")
-            .finish("NOT_GENERATED.txt")?;
+            .finish(&log_dir.join("NOT_GENERATED.txt"))?;
     }
+    metadata_log
+        .into_inner()
+        .expect("not poisoned")
+        .finish(&log_dir.join("METADATA_WARNINGS.txt"))?;
 
+    // a file that fails is unexpected (it can't be read, or isn't the
+    // JSONL cloudanalysis writes), so it fails the run
+    let nerrors = nerrors.into_inner();
+    if nerrors > 0 {
+        anyhow::bail!("{nerrors} of {} files failed (see above)", nfiles + listing_errors.len());
+    }
     println!("all done");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hist;
+    use std::path::Path;
+
+    #[test]
+    fn hist() {
+        assert!(is_hist(Path::new("/g/corpus-sme/analysed/hist/news/x.html.jsonl")));
+        assert!(!is_hist(Path::new("/g/corpus-sme/analysed/news/hist/x.html.jsonl")));
+        assert!(!is_hist(Path::new("/g/corpus-sme/analysed/news/x.html.jsonl")));
+        assert!(!is_hist(Path::new("/hist/corpus-sme/analysed/facta/x.jsonl")));
+    }
 }
