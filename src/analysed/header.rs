@@ -1,5 +1,5 @@
-//! The `<header>` of an analysed document, which has the metadata of the
-//! text. In the analysed JSONL files it is the `header` of the first line,
+//! The metadata Korp uses, from the `<header>` of an analysed document. In
+//! the analysed JSONL files the header is the `header` of the first line,
 //! as XML text:
 //!
 //! ```not_rust
@@ -15,29 +15,30 @@
 //! </header>
 //! ```
 //!
-//! The metadata is maintained by hand in the corpus repos, so nothing in it
-//! is required: the header is read as plain XML, and each field Korp uses is
-//! looked up on its own. A field that is missing or empty is `None`. What is
-//! missing is reported by [`Header::warnings`], so that it can be fixed in
-//! the corpus, but it never stops a document from being converted.
+//! The header is parsed by [`gtcorpusutil::Header`], which follows the DTD
+//! of CorpusTools (corpus.dtd). A header that doesn't follow the DTD is an
+//! error: the document fails. But the DTD allows the values to be empty
+//! (`<title/>`, `firstname=""`, …), and the metadata is maintained by hand
+//! in the corpus repos, so an empty value is `None` here. What is empty is
+//! reported by [`Header::warnings`], so that it can be fixed in the corpus,
+//! but it never stops a document from being converted.
+
+pub use gtcorpusutil::HeaderError;
 
 /// The fields of the header that Korp uses. Empty values are `None`.
 #[derive(Debug, Default, PartialEq)]
 pub struct Header {
     /// `<title>`
     pub title: Option<String>,
-    /// `<genre code="…"/>`
+    /// `<genre code="…"/>` (of the first genre)
     pub genre: Option<String>,
-    /// Each `<author>`, in order.
+    /// Each `<author>`, in order (at least one).
     pub authors: Vec<Author>,
     /// `<year>`
     pub year: Option<String>,
-    /// `<translated_from xml:lang="…"/>`: the language the text was
-    /// translated from.
+    /// `<translated_from xml:lang="…"/>` (the first): the language the text
+    /// was translated from.
     pub translated_from: Option<String>,
-    /// Why the header couldn't be read, if it couldn't: then all the
-    /// fields are `None`.
-    pub error: Option<String>,
 }
 
 /// An `<author>`.
@@ -52,8 +53,6 @@ pub enum Author {
         lastname: Option<String>,
         nationality: Option<String>,
     },
-    /// An `<author>` with neither in it.
-    Other,
 }
 
 /// A problem with the metadata of a document: which field, and what.
@@ -64,28 +63,21 @@ pub struct Warning {
 }
 
 impl Header {
-    /// Read the fields Korp uses from the header XML. Never fails: a header
-    /// that isn't XML gives an empty `Header` with `error` set.
-    pub fn parse(xml: &str) -> Self {
-        let doc = match roxmltree::Document::parse(xml) {
-            Ok(doc) => doc,
-            Err(e) => {
-                return Header {
-                    error: Some(format!("not valid XML: {e}")),
-                    ..Header::default()
-                };
-            }
-        };
-        let root = doc.root_element();
-        Header {
-            title: child(root, "title").and_then(text),
-            genre: child(root, "genre").and_then(|n| attr(n, "code")),
-            authors: children(root, "author").map(author).collect(),
-            year: child(root, "year").and_then(text),
-            translated_from: child(root, "translated_from")
-                .and_then(|n| attr(n, ("http://www.w3.org/XML/1998/namespace", "lang"))),
-            error: None,
-        }
+    /// Read the fields Korp uses from the header XML. Fails if the header
+    /// doesn't follow corpus.dtd.
+    pub fn parse(xml: &str) -> Result<Self, HeaderError> {
+        let h = gtcorpusutil::Header::parse(xml)?;
+        Ok(Header {
+            title: non_empty(&h.title),
+            genre: h.genres.first().and_then(|g| g.code.as_deref()).and_then(non_empty),
+            authors: h.authors.iter().map(author).collect(),
+            year: h.year.as_deref().and_then(non_empty),
+            translated_from: h
+                .translated_from
+                .first()
+                .and_then(|l| l.lang.as_deref())
+                .and_then(non_empty),
+        })
     }
 
     /// The first author's first name, last name and nationality, if there
@@ -117,27 +109,23 @@ impl Header {
                 problem: problem.to_string(),
             })
         };
-        if let Some(error) = &self.error {
-            warn("header", error);
-            return warnings;
-        }
         if self.title.is_none() {
-            warn("title", "missing or empty");
+            warn("title", "empty");
         }
         match &self.genre {
-            None => warn("genre", "missing or empty"),
-            Some(code) if !known_genre(code) => warn("genre", &format!("unknown genre code '{code}'")),
+            None => warn("genre", "no genre code"),
+            Some(code) if !known_genre(code) => {
+                warn("genre", &format!("unknown genre code '{code}'"))
+            }
             Some(_) => {}
         }
-        match self.authors.first() {
-            None => warn("author", "missing"),
-            Some(Author::Person {
-                firstname: None,
-                lastname: None,
-                ..
-            }) => warn("author", "a person without a name"),
-            Some(Author::Other) => warn("author", "neither a person nor unknown"),
-            Some(_) => {}
+        if let Some(Author::Person {
+            firstname: None,
+            lastname: None,
+            ..
+        }) = self.authors.first()
+        {
+            warn("author", "a person without a name");
         }
         if self.year.is_none() {
             warn("year", "missing or empty");
@@ -146,48 +134,15 @@ impl Header {
     }
 }
 
-fn author(node: roxmltree::Node) -> Author {
-    if let Some(person) = child(node, "person") {
-        Author::Person {
-            firstname: attr(person, "firstname"),
-            lastname: attr(person, "lastname"),
-            nationality: attr(person, "nationality"),
-        }
-    } else if child(node, "unknown").is_some() {
-        Author::Unknown
-    } else {
-        Author::Other
+fn author(author: &gtcorpusutil::header::Author) -> Author {
+    match author {
+        gtcorpusutil::header::Author::Person(p) => Author::Person {
+            firstname: non_empty(&p.firstname),
+            lastname: non_empty(&p.lastname),
+            nationality: p.nationality.as_deref().and_then(non_empty),
+        },
+        gtcorpusutil::header::Author::Unknown => Author::Unknown,
     }
-}
-
-fn children<'a, 'i>(
-    node: roxmltree::Node<'a, 'i>,
-    name: &'static str,
-) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
-    node.children()
-        .filter(move |n| n.is_element() && n.tag_name().name() == name)
-}
-
-fn child<'a, 'i>(node: roxmltree::Node<'a, 'i>, name: &'static str) -> Option<roxmltree::Node<'a, 'i>> {
-    children(node, name).next()
-}
-
-/// The text of `node` (all of it, also inside child elements), trimmed;
-/// `None` if empty.
-fn text(node: roxmltree::Node) -> Option<String> {
-    let s: String = node
-        .descendants()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect();
-    non_empty(&s)
-}
-
-fn attr<'a, 'n: 'a, N>(node: roxmltree::Node, name: N) -> Option<String>
-where
-    N: Into<roxmltree::ExpandedName<'a, 'n>>,
-{
-    node.attribute(name).and_then(non_empty)
 }
 
 fn non_empty(s: &str) -> Option<String> {
@@ -203,9 +158,11 @@ mod tests {
         h.warnings(|code| code == "facta").iter().map(|w| w.field).collect()
     }
 
+    const TAIL: &str = r#"<conversion_status type="standard"/><metadata><uncomplete/></metadata>"#;
+
     #[test]
     fn full_header() {
-        let h = Header::parse(
+        let h = Header::parse(&format!(
             r#"<header>
                 <title>Sámi statistihkka 2018</title>
                 <genre code="facta"/>
@@ -213,8 +170,10 @@ mod tests {
                 <translated_from xml:lang="nob"/>
                 <year>2018</year>
                 <wordcount>803</wordcount>
-            </header>"#,
-        );
+                {TAIL}
+            </header>"#
+        ))
+        .unwrap();
         assert_eq!(h.title.as_deref(), Some("Sámi statistihkka 2018"));
         assert_eq!(h.genre.as_deref(), Some("facta"));
         assert_eq!(h.first_author(), (Some("Alf"), Some("Nilsen-Børsskog"), Some("FI")));
@@ -225,14 +184,16 @@ mod tests {
 
     #[test]
     fn empty_and_missing_fields() {
-        let h = Header::parse(
+        let h = Header::parse(&format!(
             r#"<header>
                 <title/>
                 <genre code=""/>
-                <author><person firstname="" lastname="" sex="" born="" nationality=""/></author>
+                <author><person firstname="" lastname="" born="" nationality=""/></author>
                 <translated_from xml:lang=""/>
-            </header>"#,
-        );
+                {TAIL}
+            </header>"#
+        ))
+        .unwrap();
         assert_eq!(h.title, None);
         assert_eq!(h.genre, None);
         assert_eq!(h.translated_from, None);
@@ -242,26 +203,29 @@ mod tests {
 
     #[test]
     fn unknown_author_is_not_a_problem() {
-        let h = Header::parse(
-            r#"<header><title>T</title><genre code="facta"/><author><unknown/></author><year>2000</year></header>"#,
-        );
+        let h = Header::parse(&format!(
+            r#"<header><title>T</title><genre code="facta"/><author><unknown/></author><year>2000</year>{TAIL}</header>"#
+        ))
+        .unwrap();
         assert_eq!(h.authors, [Author::Unknown]);
         assert!(fields(&h).is_empty());
     }
 
     #[test]
-    fn unknown_genre_and_no_author() {
-        let h = Header::parse(r#"<header><title>T</title><genre code="hist"/><year>1900</year></header>"#);
+    fn unknown_genre() {
+        let h = Header::parse(&format!(
+            r#"<header><title>T</title><genre code="hist"/><author><unknown/></author><year>1900</year>{TAIL}</header>"#
+        ))
+        .unwrap();
         let w = h.warnings(|code| code == "facta");
         assert_eq!(w[0].problem, "unknown genre code 'hist'");
-        assert_eq!(fields(&h), ["genre", "author"]);
+        assert_eq!(fields(&h), ["genre"]);
     }
 
     #[test]
-    fn not_xml() {
-        let h = Header::parse("<header><title>T</header>");
-        assert!(h.error.is_some());
-        assert_eq!(h.title, None);
-        assert_eq!(fields(&h), ["header"]);
+    fn not_following_the_dtd_is_an_error() {
+        assert!(Header::parse("<header><title>T</header>").is_err());
+        // no <author>
+        assert!(Header::parse(&format!(r#"<header><title>T</title><genre code="facta"/>{TAIL}</header>"#)).is_err());
     }
 }

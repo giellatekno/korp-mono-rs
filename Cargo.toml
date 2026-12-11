@@ -18,7 +18,7 @@ rayon = "1.10.0"
 serde = { version = "1.0.218", features = ["derive"] }
 tap = "1.0.1"
 walkdir = "2.5.0"
-gtcorpusutil = { git = "https://github.com/giellatekno/gtcorpusutil", rev = "0df0f7d0c7329995ccd9a21d424796cffa4c2801" }
+gtcorpusutil = { git = "https://github.com/giellatekno/gtcorpusutil", rev = "fabd3392f6cedb5885d232b61fafe62e3186c428" }
 # the rust port of hfst (same rev as cloudanalysis/runner)
 hfst = { git = "https://github.com/divvun/hfst-rs", rev = "efd3e891980ef5812ec9fa4e201d35d6ba9c4f1a", default-features = false }
 indicatif = { version = "0.18.4", features = ["rayon", "improved_unicode"] }

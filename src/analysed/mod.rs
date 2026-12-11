@@ -23,8 +23,10 @@ impl AnalysedDocument {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let sentences = jsonl::Reader::open(path)?;
         let document = sentences.document();
-        // never fails: what is missing is reported by Header::warnings
-        let header = Header::parse(&document.header);
+        // A header that doesn't follow corpus.dtd fails the file. Empty
+        // values don't: they are reported by Header::warnings.
+        let header = Header::parse(&document.header)
+            .map_err(|e| anyhow::anyhow!("the header doesn't follow corpus.dtd: {e}"))?;
         Ok(AnalysedDocument {
             lang: document.lang.clone(),
             header,
