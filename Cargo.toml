@@ -27,6 +27,7 @@ tracing-indicatif = "0.3.14"
 tracing-subscriber = "0.3.23"
 without-ats = "0.1"
 rand = "0.10.3"
+string_write_with_replacements = { git = "https://github.com/giellatekno/string_write_with_replacements", rev = "59548354ab2ae9a8c7fbfece32f5379da6e37a9c" }
 
 [dev-dependencies]
 serde_json = "1"

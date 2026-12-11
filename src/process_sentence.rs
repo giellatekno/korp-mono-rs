@@ -11,7 +11,7 @@
 use std::fmt::Write;
 
 use giellacg_models::{Analysis, Cohort, Pos, Tag};
-use itertools::Itertools;
+use string_write_with_replacements::{ReplaceWriter, multi::replace_many_into};
 
 use crate::lemma::Lemmatizer;
 
@@ -62,10 +62,23 @@ where
             let analysis = reading.analysis.as_ref().expect("has analysis");
             lemma = lemmatizer.lemma(wf, reading);
             if let Some(f) = analysis.func {
-                func = f.replace('>', "→").replace('<', "←");
+                func.clear();
+                replace_many_into(&mut func, f, &[(">", "→"), ("<", "←")]);
             }
             dep = dep.or(analysis.deprel);
-            msd = tags_of(analysis).join(".");
+            // No "/" in the msd (Ex/V, Der/PassL, Cmp/SgNom → Ex_V, …), like
+            // clean_msd() in korp_mono.py: korp-backend splits cqp's
+            // word/lemma/pos/msd/… output on "/" from the right, so a "/" in
+            // any attribute but the word shifts the others into the word
+            // ("vuvdojuvvon/vuovdit/V" in the KWIC).
+            msd.clear();
+            for (i, tag) in tags_of(analysis).enumerate() {
+                if i > 0 {
+                    msd.push('.');
+                }
+                write!(ReplaceWriter::new(&mut msd, "/", "_"), "{tag}")
+                    .expect("write! to String never errors");
+            }
             pos = analysis.pos;
         }
 
@@ -163,6 +176,23 @@ mod tests {
                 self_id: "22",
                 func: "-F←OBJ",
                 parent_id: "19\n",
+            },
+        );
+    }
+
+    #[test]
+    fn no_slash_in_msd() {
+        // korp-backend splits cqp output on "/": none in the msd (see process_sentence)
+        test_case_json(
+            r#"{"p":0,"s":[{"w":"vuvdojuvvon","ds":14,"dp":13,"rs":[{"l":"vuovdit","ts":["Ex/V","TV","Der/PassL","V","IV","PrfPrc","<W:0.0>","@FS-IMV"]}]}]}"#,
+            Processed {
+                word_form: "vuvdojuvvon",
+                lemma: "vuovdit",
+                pos: "V",
+                msd: "Ex_V.TV.Der_PassL.V.IV.PrfPrc",
+                self_id: "14",
+                func: "FS-IMV",
+                parent_id: "13\n",
             },
         );
     }
