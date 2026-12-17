@@ -37,6 +37,31 @@ pub fn generation_input(reading: &Reading) -> String {
     parts.join("#")
 }
 
+/// The original analysis of `reading`, written the same way as
+/// [`generation_input`], so that the two can be compared in the log: all the
+/// tags of all the parts, as they are, but not the weight, syntactic
+/// function or dependency.
+pub fn original_msd(reading: &Reading) -> String {
+    let mut parts: Vec<String> = reading
+        .chain()
+        .map(|r| {
+            let mut s = String::from(r.lemma);
+            match &r.analysis {
+                Some(analysis) => {
+                    for tag in analysis.all_tags() {
+                        s.push('+');
+                        s.push_str(&tag.to_string());
+                    }
+                }
+                None => s.push_str("+?"),
+            }
+            s
+        })
+        .collect();
+    parts.reverse();
+    parts.join("#")
+}
+
 /// Common tags to always remove from the generation string.
 /// Returns `true` if the tag should be kept.
 fn tag_common_filter(tag: &Tag) -> bool {
@@ -185,5 +210,30 @@ fn ex_to_pos(tag: Tag) -> Tag {
     match tag {
         Tag::Ex(pos) => Tag::Pos(pos),
         tag => tag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn original_msd_and_input_line_up() {
+        let mut reading = Reading::from_tags(
+            "vástu",
+            ["N", "Sem/Dummytag", "Pl", "Acc", "<W:0.0>", "@-F<OBJ", "#22->19"],
+        );
+        reading.sub = Some(Box::new(Reading::from_tags(
+            "vurkkodit",
+            ["Ex/V", "TV", "Gram/3syll", "Der/NomAct", "N", "Cmp/SgNom", "Cmp", "<W:0.0>"],
+        )));
+        assert_eq!(
+            original_msd(&reading),
+            "vurkkodit+Ex/V+TV+Gram/3syll+Der/NomAct+N+Cmp/SgNom+Cmp#vástu+N+Sem/Dummytag+Pl+Acc"
+        );
+        assert_eq!(
+            generation_input(&reading),
+            "vurkkodit+V+TV+Der/NomAct+N+Cmp/SgNom+Cmp#vástu+N+Sg+Nom"
+        );
     }
 }

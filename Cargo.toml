@@ -7,7 +7,6 @@ edition = "2024"
 anyhow = "1.0.96"
 clap = { version = "4.5.30", features = ["derive"] }
 dedent = "0.1.1"
-env_logger = "0.11.7"
 # giellacg-models must have the same git url and rev as giellacgparser's
 # dependency on it, or the types are different crates
 giellacgparser = { git = "https://github.com/giellatekno/giellacgparser", rev = "6c3e65beb3372a2b92d1a4e6a212c77da5edadb6", default-features = false, features = ["jsonl"] }
@@ -23,8 +22,7 @@ gtcorpusutil = { git = "https://github.com/giellatekno/gtcorpusutil", rev = "fab
 hfst = { git = "https://github.com/divvun/hfst-rs", rev = "efd3e891980ef5812ec9fa4e201d35d6ba9c4f1a", default-features = false }
 indicatif = { version = "0.18.4", features = ["rayon", "improved_unicode"] }
 tracing = "0.1.44"
-tracing-indicatif = "0.3.14"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["chrono", "fmt", "std"] }
 without-ats = "0.1"
 rand = "0.10.3"
 string_write_with_replacements = { git = "https://github.com/giellatekno/string_write_with_replacements", rev = "59548354ab2ae9a8c7fbfece32f5379da6e37a9c" }

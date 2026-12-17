@@ -12,6 +12,8 @@ use hfst::hfst_input_stream::HfstInputStream;
 use hfst::hfst_transducer::{AnyTransducer, HfstTransducer};
 use hfst::transducer::{Transducer, UnweightedTables, WeightedTables};
 
+use crate::logging;
+
 /// An optimized-lookup (`.hfstol`) transducer.
 #[derive(Clone)]
 pub enum Fst {
@@ -58,7 +60,11 @@ impl Fst {
                     .collect()
             }
             Err(e) => {
-                tracing::warn!(input, "generator lookup failed: {e}");
+                tracing::error!(
+                    target: logging::ERROR,
+                    "{}",
+                    logging::columns([&format!("generator lookup of {input} failed: {e}")])
+                );
                 vec![]
             }
         }
@@ -80,21 +86,15 @@ impl GenAttempt {
 }
 
 /// Everything that was tried when generating the lemma of one word, for
-/// the generation log.
+/// the log.
 pub struct GenStatus {
     /// The word form we're generating the lemma for.
     pub word_form: String,
-    /// The reading, in the giella-cg text format.
-    pub reading: String,
+    /// The original analysis, see [`original_msd`](super::original_msd).
+    pub original_msd: String,
     /// All the attempts made at generating a lemma, in order. Only the last
     /// one can be a success.
     pub attempts: Vec<GenAttempt>,
-}
-
-impl GenStatus {
-    pub fn is_success(&self) -> bool {
-        self.attempts.iter().any(GenAttempt::is_success)
-    }
 }
 
 /// A generator fst, with a cache of the lookups it has done.

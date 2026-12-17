@@ -11,7 +11,7 @@ mod generate;
 
 use giellacg_models::Reading;
 
-pub use gen_input::generation_input;
+pub use gen_input::{generation_input, original_msd};
 pub use generate::{Fst, GenStatus, Generator, GeneratorPool};
 
 /// Finds the lemma of a word, from its reading.
@@ -20,7 +20,7 @@ pub trait Lemmatizer {
 }
 
 /// Generate the lemmas of compounds and derivations with a generator, and
-/// keep what was done, for the generation log.
+/// keep what was done, for the log.
 pub struct GeneratingLemmatizer<'g> {
     pub generator: &'g mut Generator,
     pub statuses: Vec<GenStatus>,
@@ -44,7 +44,7 @@ impl Lemmatizer for GeneratingLemmatizer<'_> {
         let (lemma, attempts) = self.generator.generate(&input);
         self.statuses.push(GenStatus {
             word_form: word_form.to_string(),
-            reading: reading.to_giellacg_string(1),
+            original_msd: original_msd(reading),
             attempts,
         });
         // When nothing could be generated, use the word form.
