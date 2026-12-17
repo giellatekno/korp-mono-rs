@@ -156,6 +156,10 @@ fn nominalize_top_noun_or_adjective_tag(tag: Tag) -> Option<Tag> {
     match tag {
         Pl => Some(Sg),
         Nom | Com | Gen | Ess | Acc | Ill | Loc | Ela | Ine => Some(Nom),
+        // Partitive, adessive, allative, ablative, translative, abessive and
+        // instructive: cases of fkv (and other Finnic languages), which
+        // giellacg-models has no variants for.
+        Unknown("Par" | "Ade" | "All" | "Abl" | "Tra" | "Abe" | "Ins") => Some(Nom),
         PxSg2 | PxSg3 | PxDu1 | PxDu2 | PxDu3 | PxPl1 | PxPl2 | PxPl3 => None,
         other => Some(other),
     }
@@ -235,5 +239,20 @@ mod tests {
             generation_input(&reading),
             "vurkkodit+V+TV+Der/NomAct+N+Cmp/SgNom+Cmp#vástu+N+Sg+Nom"
         );
+    }
+
+    #[test]
+    fn finnic_cases_to_nom() {
+        for case in ["Par", "Ade", "All", "Abl", "Tra", "Abe", "Ins"] {
+            let mut reading = Reading::from_tags("neuvo", ["N", "Pl", "Dial/Por", case]);
+            reading.sub = Some(Box::new(Reading::from_tags(
+                "hevonen",
+                ["N", "Cmp/SgNom", "Cmp"],
+            )));
+            assert_eq!(
+                generation_input(&reading),
+                "hevonen+N+Cmp/SgNom+Cmp#neuvo+N+Sg+Dial/Por+Nom"
+            );
+        }
     }
 }
