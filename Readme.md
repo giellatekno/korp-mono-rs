@@ -63,28 +63,18 @@ is in the analysis. For example (one line in the log):
 
 ## Useful one-liners
 
-`$'\t'` is how to write a tab in bash and zsh (`grep "\t"` doesn't find tabs).
+Since the logfile is tab-separated, grepping for `<tab> category <tab>` picks
+only that category. Note that in bash and zsh, `$'\t'` has to be used to find
+tabs. (`rg` works better as a `grep`-alternative, e.g. `rg "\tgen-fail\t" ...`
+works fine).
 
 ```bash
-# every word form that couldn't be generated, and how many times, most first
-grep $'\tgen-fail\t' korp-mono-sme.log | cut -f3 | sort | uniq -c | sort -nr
+# generation failures: all unique
+grep $'\tgen-fail\t' korp-mono-sme.log | cut -f3- | sort | uniq
 
-# the last tag of the original analysis of those that failed, most first:
-# are there cases that we don't turn into Nom?
-grep $'\tgen-fail\t' korp-mono-sme.log | cut -f4 | sed 's/.*+//' | sort | uniq -c | sort -nr
+# metadata: documents missing title
+grep $'\tmeta\ttitle\t' korp-mono-sme.log | cut -f5 | sed 's,/analysed/,/converted/,;s/\.jsonl$/.xml/' | sort
 
-# the original msd, and what was attempted, of the failures that end in +Par
-grep $'\tgen-fail\t' korp-mono-sme.log | cut -f4,5 | grep $'+Par\t' | sort -u
-
-# everything about word forms that start with "hevos"
-grep $'\tgen-[a-z]*\thevos' korp-mono-sme.log
-
-# the missing metadata, counted
-grep $'\tmeta\t' korp-mono-sme.log | cut -f3,4 | sort | uniq -c | sort -nr
-
-# the documents that lack a year
-grep $'\tmeta\tyear\t' korp-mono-sme.log | cut -f5 | sort
-
-# what failed, and the counts
-grep -E $'\t(error|summary)\t' korp-mono-sme.log
+# metadata: documents missing year
+grep $'\tmeta\tyear\t' korp-mono-sme.log | cut -f5 | sed 's,/analysed/,/converted/,;s/\.jsonl$/.xml/'| sort
 ```
