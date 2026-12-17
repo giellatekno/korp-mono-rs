@@ -70,7 +70,10 @@ works fine).
 
 ```bash
 # generation failures: all unique
-grep $'\tgen-fail\t' korp-mono-sme.log | cut -f3- | sort | uniq
+grep $'\tgen-fail\t' korp-mono-sme.log | cut -f3- | sed 's,/analysed/,/converted/,;s/\.jsonl$/.xml/' | sort | uniq
+
+# generation failures: all unique, no file paths (cut only fields 3,4,5)
+grep $'\tgen-fail\t' korp-mono-sme.log | cut -f3-5 | sed 's,/analysed/,/converted/,;s/\.jsonl$/.xml/' | sort | uniq
 
 # metadata: documents missing title
 grep $'\tmeta\ttitle\t' korp-mono-sme.log | cut -f5 | sed 's,/analysed/,/converted/,;s/\.jsonl$/.xml/' | sort
